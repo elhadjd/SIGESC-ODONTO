@@ -184,15 +184,23 @@ Paralelos: Receita médica (PDF térmico), Agenda do médico, Contabilidade por 
 
 10. Menu **não lista Serviços nem Fichas clínicas** (existem rotas/views).  
 11. Dashboard: gráfico “Atividade Semanal” é placeholder.  
-12. Controllers resource incompletos (`create`/`store`/`destroy` vazios em faturação, etc.).  
+12. Controllers resource incompletos (`create`/`store`/`destroy` vazios em faturação, etc.); rotas resource órfãs em Médicos/Receita geram 500 se acedidas.  
 13. `PacienteStoreUpdateRequest`: `nif` unique sem ignorar o próprio ID no update → editar paciente falha.  
 14. Dados de teste no dump (consultas com queixas “a”, “b”, “c”; múltiplas consultas por mesma marcação).  
-15. Utilizadores no dump referem `id_funcionario` que podem não existir no extract de funcionários (dump parcial / inconsistente).  
+15. Dump com **integridade destruída**: ~6/9 users órfãos de funcionário; ~49/64 marcações com paciente ausente; `consultas.id_funcionario` quase sempre NULL/0.  
 16. Mistura `PDF` facade antiga vs `Barryvdh\DomPDF\Facade\Pdf`.  
 17. `public/composer.json` e `composer.lock` dentro de `public/` — artefacto errado.  
 18. Tipografia de permissões inconsistente (`Medico` vs `Médico` em filtros `funcao`).  
 19. API inexistente; testes inexistentes de verdade.  
-20. `composer.json` tem `database/seeds` (Laravel antigo) em vez de `database/seeders`.
+20. `composer.json` tem `database/seeds` (Laravel antigo) em vez de `database/seeders`.  
+21. **View `pages.users.edit` inexistente** — `UserController::edit` rebenta.  
+22. Model `Pagamento` sem `$table` → Eloquent assume `pagamentos` (errado; real = `pagamento`); fillable vazio.  
+23. `estatisticafinController` liga médico por `funcionarios.email = auth email` (join errado); se falhar, **expõe todos os pagamentos**.  
+24. `User::search` / `RegisterController` / `UserFactory` ainda usam coluna `name` (inexistente no schema real).  
+25. `consultaController::store`: `json_decode(planejamento_final)` sem null-check → risco de crash no foreach.  
+26. Layout carrega `demo.js` + `dashboard.js` em **todas** as páginas; sem `@stack('scripts')`; Select2/DataTables/SweetAlert em `public/plugins` mas não ligados (classes `select2` / `id="example1"` mortas).  
+27. Form de estatística médica **sem botão submit**; classes Bootstrap 5 misturadas em stack BS4.  
+28. Charset misto no dump (`latin1` + `utf8mb4`) e engine predominantemente **MyISAM** (sem FKs possíveis).
 
 ---
 
@@ -209,11 +217,13 @@ Paralelos: Receita médica (PDF térmico), Agenda do médico, Contabilidade por 
 
 **Pontos negativos**
 - Controllers com SQL ad-hoc (`DB::table`) em vez de Eloquent + repositories.  
-- Naming caótico (camelCase vs PascalCase).  
+- Naming caótico (camelCase vs PascalCase); ficheiro ≠ classe em vários controllers (`marcacaoController.php` / `MarcacaoController`).  
 - Models sem relações (`Consulta` ↔ `Marcacao` ↔ `Paciente` ↔ `Pagamento`).  
 - Lógica financeira concentrada e difícil de auditar (prestações).  
 - Kernel/Middleware ainda no formato pré-Laravel 11, com `CheckForMaintenanceMode` legado.  
-- `RouteServiceProvider` ainda usa `$namespace` estilo L5 **e** `web.php` usa `::class` imports — híbrido confuso.
+- `RouteServiceProvider` ainda usa `$namespace` estilo L5 **e** `web.php` usa `::class` imports — híbrido confuso.  
+- Controllers mortos/stubs: `CargoController`, `dadosEmpresaController` (sem rotas úteis).  
+- Isolamento de dados frágil em `estatisticafin` (email) vs correcto em `ficha`/`Estatistica` (`id_funcionario` + `abort(403)`).
 
 ### 6.2 Frontend / Design atual
 
@@ -458,14 +468,65 @@ O projecto considera-se **funcional e premium** quando:
 Mesmo antes do redesign completo:
 1. Corrigir HTML do login e aplicar hero brand Djenda.  
 2. CSS tokens mínimos no layout (cores + fontes).  
-3. Remover plugins JS não usados do layout global (ganho de performance).  
+3. Remover `demo.js` / `dashboard.js` / plugins JS não usados do layout global; adicionar `@stack('scripts')`.  
 4. Substituir info-boxes gritantes por estat cards sóbrios.  
 5. Padronizar botões primários/secundários e badges de estado.  
-6. Empty states com uma frase útil + CTA (“Agendar primeira marcação”).
+6. Empty states com uma frase útil + CTA (“Agendar primeira marcação”).  
+7. Ligar Select2/SweetAlert2 (já em `public/plugins`) ou remover as classes mortas.  
+8. Unificar documentos PDF sob logo/nome `$sobre` (Djenda) — remover `Floridente.jpg`.
 
 ---
 
-## 16. Conclusão
+## 16. Apêndice C — Achados aprofundados (controllers / schema / UI)
+
+### C.1 Matriz resource (completo vs stub)
+
+| Controller | index | create | store | show | edit | update | destroy | Extra |
+|---|---|---|---|---|---|---|---|---|
+| User | ✅ | ✅ | ✅ | ❌ | ✅† | ❌ | ✅ | search |
+| funcionario / paciente / servico | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | search |
+| marcacao | ✅ | ❌* | ✅ | ✅* | ✅ | ✅ | ✅ | search, agendaMedico |
+| consulta | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ | search, procedimentos |
+| facturacao | ✅ | ❌ | ❌ | ✅ PDF | ✅ | ✅ | ❌ | search, proforma, liquidar |
+| ficha | ✅ | — | — | ✅ PDF | — | — | — | search |
+| Medicos / Receita / Estatística* / Contabilidade / Sobre | parcial | — | — | — | — | — | — | ver secção 2.3 |
+
+\* `marcacao.show` = formulário de create · † view `users/edit` **em falta**
+
+### C.2 Integridade do dump (amostra)
+
+| Relação | Problema |
+|---|---|
+| `users` → `funcionarios` | 6/9 órfãos (só ids 27, 38, 39 existem no extract) |
+| `marcacao` → `pacientes` | ~49/64 com paciente ausente |
+| `consultas.id_funcionario` | ~94/94 NULL ou 0 |
+| `pagamento` → `pacientes` | vários `id_paciente=0` ou ausentes |
+| `planejamento_tratamento` / `procedimentos_realizados` | 0 rows — schema morto; fluxo real = `servico_consulta` |
+
+### C.3 Models problemáticos
+
+- `Factura`, `Empresa` — vazios; faturação não os usa.  
+- `Cargo` → tabela `cargos` inexistente.  
+- `Pagamento` → pluralização errada + fillable vazio.  
+- `Ficha` — alias sobre `pacientes`.  
+- `Consultas` fillable sem `id_funcionario`; `Servico_Consulta` fillable sem `status`.
+
+### C.4 UI — notas por área (1–5)
+
+| Área | Nota | Nota-chave |
+|---|---|---|
+| Layout / menu | 3 | Completo mas hide via CSS; assets demo |
+| Login | 2 | Genérico; HTML inválido; sem identidade |
+| Dashboard | 3.5 | Melhor página “produto”; gráfico placeholder |
+| Pacientes / Marcações | 3–3.5 | Forms bons; bugs HTML/Select2 |
+| Consultas | 3.5 | Fluxo clínico forte; UI pesada no mobile |
+| Faturação / Receita | 3–3.5 | PDFs bons; UI app irregular |
+| Brand global | 2 | Djenda vs Floridente vs Tecno Excelência |
+| Mobile | 2.5 | Sidebar ok; tabelas sem `table-responsive` |
+
+---
+
+## 17. Conclusão
 
 **Djenda já tem o coração de um software clínico odontológico útil** (marcação → atendimento com plano → caixa → PDF). O que falta não é “inventar o produto”, é:
 
@@ -477,4 +538,4 @@ Seguir as Fases 0–6 neste documento é o caminho mais seguro para ficar **func
 
 ---
 
-*Documento gerado por auditoria estática do repositório. Não substitui testes de penetração nem validação clínica com a equipa da Clínica Djenda.*
+*Documento gerado por auditoria estática do repositório, enriquecida com revisões aprofundadas de controllers, schema/SQL e UI. Não substitui testes de penetração nem validação clínica com a equipa da Clínica Djenda.*
